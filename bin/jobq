@@ -63,6 +63,7 @@ WAIT_SECONDS = 540          # below the 10 minutes an agent's command may take
 NOT_FINISHED = 75
 ACTIVE = ("queued", "running")
 TEST_ACTIONS = {"test", "test-without-building"}
+ACTIONS = TEST_ACTIONS | {"build", "build-for-testing", "analyze", "archive", "install", "clean"}
 ERROR_LINE = re.compile(r"error: |: error|\bfailed\b|\*\* .* FAILED|crashed with signal|Restarting after")
 
 
@@ -515,6 +516,18 @@ def span(seconds: float) -> str:
     return f"{s}s" if s < 60 else f"{s // 60}m{s % 60:02}s" if s < 3600 else f"{s // 3600}h{s % 3600 // 60:02}m"
 
 
+def kind(job: dict) -> str:
+    """What the job does: the xcodebuild action, or the start of the command for run."""
+    cmd = job["cmd"]
+    if job["kind"] == "run":
+        text = " ".join(" ".join(cmd).split())
+        return f"run: {text if len(text) <= 40 else text[:37] + '...'}"
+    if "-exportArchive" in cmd:
+        return "export"
+    actions = [a for a in cmd if a in ACTIONS]
+    return " ".join([a for a in actions if a != "clean"] or actions) or "build"     # xcodebuild's default
+
+
 def headline(job: dict) -> str:
     now = time.time()
     if job["state"] == "queued":
@@ -528,7 +541,7 @@ def headline(job: dict) -> str:
             f", took {span(job['ended'] - job['started'])}" if "started" in job else "")
     else:
         when = "its runner was killed" + (", the command still runs" if still_runs(job) else "")
-    text = f"job {job['id']} {job['state']} {when}: {job['label']}"
+    text = f"job {job['id']} {job['state']} {when}: [{kind(job)}] {job['label']}"
     s = job.get("summary")
     if s:
         text += f", {s['passed']} passed, {s['failed']} failed, {s['skipped']} skipped"

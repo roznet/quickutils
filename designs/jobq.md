@@ -31,6 +31,8 @@ without dependencies, so copying it works too.
   folder fail with "database is locked".
 - **`jobq status` says why each job waits** (`waiting_for`): the running and earlier queued jobs with its key, or a free
   slot. It reuses `may_start`, so a change to the order rules must keep the two in step.
+- **Each status line has the kind of job** (`kind`): the xcodebuild action, or the start of the command for `run`.
+  passed/failed is the command's exit code; test counts come from the result bundle, so only `xcode` tests have them.
 - **Several jobs of one checkout run one after the other**, as they share a build folder: submit the short ones first. A
   job with its own `-derivedDataPath` can run next to a long one, but compiles everything again. `jobq status` gives this
   hint (`parallel_hint`) when a slot is free and only the build folder holds an xcode job back.

@@ -136,6 +136,26 @@ def test_parallel_hint(monkeypatch):
         assert jobq.parallel_hint([other], [first, other]) == ""
 
 
+@pytest.mark.parametrize("how, cmd, expected", [
+    ("xcode", ["-scheme", "A", "-destination", "platform=macOS", "test"], "test"),
+    ("xcode", ["-scheme", "A", "build"], "build"),
+    ("xcode", ["-scheme", "A"], "build"),
+    ("xcode", ["clean", "archive", "-scheme", "A"], "archive"),
+    ("xcode", ["clean", "-scheme", "A"], "clean"),
+    ("xcode", ["-exportArchive", "-archivePath", "a"], "export"),
+    ("run", ["swift", "test"], "run: swift test"),
+    ("run", ["sh", "-c", "echo a\n" + "b" * 60], "run: sh -c echo a " + "b" * 24 + "..."),
+])
+def test_kind(how, cmd, expected):
+    assert jobq.kind({"kind": how, "cmd": cmd}) == expected
+
+
+def test_kind_in_status(box):
+    i = box.submit("true", "a", "--label", "mine")
+    box("wait", str(i))
+    assert ": [run: sh -c true] mine" in box("status")
+
+
 def test_wait_timeout(box):
     i = box.submit("sleep 20")
     assert "not finished yet" in box("wait", str(i), "--timeout", "0.5", code=75)
