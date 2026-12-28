@@ -32,7 +32,7 @@ without dependencies, so copying it works too.
 - **`jobq status` says why each job waits** (`waiting_for`): the running and earlier queued jobs with its key, or a free
   slot. It reuses `may_start`, so a change to the order rules must keep the two in step.
 - **Each status line has the kind of job** (`kind`): the xcodebuild action, or the start of the command for `run`.
-  passed/failed is the command's exit code; test counts come from the result bundle, so only `xcode` tests have them.
+  passed/failed is the command's exit code; test counts come from the result bundle for `xcode`, from the log for `run`.
 - **Several jobs of one checkout run one after the other**, as they share a build folder: submit the short ones first. A
   job with its own `-derivedDataPath` can run next to a long one, but compiles everything again. `jobq status` gives this
   hint (`parallel_hint`) when a slot is free and only the build folder holds an xcode job back.
@@ -54,5 +54,11 @@ Project docs usually show plain `xcodebuild`, so agents need a push: a PreToolUs
 and answers with the `jobq` command. That hook is part of the Claude config, not of this repo.
 
 ## Gotchas
+- Android emulators are shared by all slots, and the default key of `run` is the folder, so two worktrees could test on
+  one emulator at once. Gradle's `connected...Test` tasks get `--lock android-emulator` automatically (`EMULATOR_TASK`);
+  other commands that use an emulator must give it.
+- `run` has no result bundle: its failures are the log lines that match `ERROR_LINE` and its test counts the last
+  lines that match `TALLY_LINES` (swift, pytest, Kotlin and Gradle). Another tool's format needs its pattern there.
+  Gradle prints a count only when a test failed.
 - A script that picks its own simulator: `jobq run --device 'iPhone 17' -- cmd --device {udid}`.
 - Tests: `uv run --with pytest --no-project python -m pytest -q tests/test_jobq.py`

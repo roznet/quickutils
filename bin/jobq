@@ -8,7 +8,8 @@ slots (2 by default, shared by every kind of job).
     jobq xcode -project A.xcodeproj -scheme A \\
         -destination 'platform=iOS Simulator,name=iPhone 17' test
                           queue an xcodebuild command, prints the job number
-    jobq run -- cmd args  queue any other command
+    jobq run -- cmd args  queue any other command (Gradle, swift test, long scripts); it runs
+                          without a shell: for pipes or && use  jobq run -- sh -c '...'
     jobq wait 12          wait for the job (at most 9 minutes, then exit 75: call again)
     jobq status [12]      the queue and why jobs wait, or one job with its failures
     jobq log 12           last lines of the log (--errors, -n N, --path)
@@ -23,6 +24,11 @@ Options of xcode and run, before the command:
     --max-minutes N       stop it after N minutes (default 60)
     --erase               empty the simulator first
     --device 'iPhone 17'  run only: give it a simulator, as {udid} in the command and $JOBQ_UDID
+
+Android emulators are not per slot, so jobs that use one take turns. Gradle's connected...Test
+tasks get `--lock android-emulator` by themselves; give it to any other command that uses one.
+
+To be told when a long job ends, run `jobq wait N --timeout 0` in the background.
 
 Each slot has its own simulators, called "jobq-<slot> <device>". For xcode, keep the
 simulator's name in -destination: the slot's own simulator of that type is put in its place.
@@ -64,7 +70,19 @@ NOT_FINISHED = 75
 ACTIVE = ("queued", "running")
 TEST_ACTIONS = {"test", "test-without-building"}
 ACTIONS = TEST_ACTIONS | {"build", "build-for-testing", "analyze", "archive", "install", "clean"}
-ERROR_LINE = re.compile(r"error: |: error|\bfailed\b|\*\* .* FAILED|crashed with signal|Restarting after")
+ERROR_LINE = re.compile(
+    r"error: |: error|\bfailed\b|\*\* .* FAILED|crashed with signal|Restarting after"    # xcodebuild, swift
+    r"|^(?:FAILED|ERROR) \S+\.py\b"                                                     # pytest's summary
+    r"|^e: |^(?:> Task |\S.* > ).* FAILED$")                                            # kotlin, gradle
+# The last line of each kind is the total of a `run` job's tests.
+TALLY_LINES = [re.compile(p) for p in (
+    r"^=* ?(\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|warnings?|errors?)\b.*?) in [\d.]+s",   # pytest
+    r"^(\d+ tests? completed, .*)",                         # gradle, which prints it only when a test failed
+    r"^\s*(Executed [1-9]\d* tests?, with .*? failures?)",   # swift test, XCTest
+    r"(Test run with [1-9]\d* tests?.*? (?:passed|failed))\b",     # swift test, Swift Testing
+)]
+EMULATOR_TASK = re.compile(r"\bconnected\w*(?:Test|Check)\b")
+EMULATOR_LOCK = "android-emulator"
 
 
 class Problem(Exception):
@@ -387,6 +405,8 @@ def submit(args: argparse.Namespace, kind: str, cmd: list[str]) -> int:
         devices, tests = check_xcodebuild(cmd)
     for d in devices:
         newest_runtime(d)       # a wrong name fails now, not when its turn comes
+    if kind == "run" and not args.lock and any(EMULATOR_TASK.search(a) for a in cmd):
+        args.lock = EMULATOR_LOCK
     label = args.label or option(cmd, "-scheme") or os.path.basename(cmd[0])
     source = source_state(cwd)
     with queue_lock():
@@ -488,11 +508,24 @@ def run(job_id: int, alive_fd: int) -> None:
     if job["source"] and "changed" not in job and source_state(job["cwd"]) != job["source"]:
         job["changed"] = "while it ran"
     state = "cancelled" if why == "cancelled" else "passed" if proc.returncode == 0 and not why else "failed"
-    finish(state, exit=proc.returncode, why=why, summary=test_summary(job["bundle"]))
+    finish(state, exit=proc.returncode, why=why, summary=test_summary(job["bundle"]),
+           tally=tally(job_id) if job["kind"] == "run" else None)
 
 
 def load_own(job_id: int) -> dict:
     return json.loads((job_dir(job_id) / "job.json").read_text())
+
+
+def tally(job_id: int) -> str | None:
+    """The test counts that the command of a `run` job printed, else None."""
+    found = {}
+    with open(job_dir(job_id) / "log", errors="replace") as f:
+        for line in f:
+            for pattern in TALLY_LINES:
+                m = pattern.search(line)
+                if m:
+                    found[pattern] = m.group(1).strip()[:200]
+    return "; ".join(found.values()) or None
 
 
 def test_summary(bundle: str | None) -> dict | None:
@@ -545,6 +578,8 @@ def headline(job: dict) -> str:
     s = job.get("summary")
     if s:
         text += f", {s['passed']} passed, {s['failed']} failed, {s['skipped']} skipped"
+    elif job.get("tally"):
+        text += f", {job['tally']}"
     return text
 
 
@@ -566,7 +601,7 @@ def details(job: dict) -> str:
     if len(failures) > 20:
         lines.append(f"  ... and {len(failures) - 20} more")
     if job["state"] in ("failed", "error", "lost") and not failures:
-        lines += [f"  {line}" for line in error_lines(job["id"])[-10:]]
+        lines += [f"  {line}" for line in error_lines(job["id"])[-20:]]
     lines += [f"  folder {job['cwd']}", f"  log    {job_dir(job['id']) / 'log'}"]
     if job.get("bundle") and os.path.exists(job["bundle"]):
         lines.append(f"  result {job['bundle']}")

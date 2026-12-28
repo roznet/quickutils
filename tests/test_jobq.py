@@ -150,6 +150,61 @@ def test_kind(how, cmd, expected):
     assert jobq.kind({"kind": how, "cmd": cmd}) == expected
 
 
+@pytest.mark.parametrize("line, shown", [
+    ("FAILED tests/test_x.py::test_bad - AssertionError: wrong", True),
+    ("ERROR tests/test_x.py - ImportError: no module", True),
+    ("e: file:///x/app/src/Foo.kt:12:5 Unresolved reference 'bar'.", True),
+    ("> Task :app:compileDebugKotlin FAILED", True),
+    ("FooTest > gradesRed FAILED", True),
+    ("Foo.swift:3:1: error: cannot find 'x' in scope", True),
+    ("** TEST FAILED **", True),
+    ("> Task :app:testDebugUnitTest", False),
+    ("FooTest > gradesRed PASSED", False),
+    ("ERROR    root:x.py:3 a log line that pytest captured", False),
+    ("w: file:///x/app/src/Foo.kt:12:5 unused variable", False),
+])
+def test_error_lines(line, shown):
+    assert bool(jobq.ERROR_LINE.search(line)) == shown
+
+
+def test_failures_of_run_in_status(box):
+    i = box.submit("echo 'FAILED tests/test_x.py::test_bad - wrong'; echo '1 failed, 2 passed'; exit 1")
+    assert "FAILED tests/test_x.py::test_bad" in box("wait", str(i), code=1)
+
+
+@pytest.mark.parametrize("log, expected", [
+    ("2 failed, 1 passed in 0.04s", "2 failed, 1 passed"),
+    ("===== 5000 passed, 3 skipped in 45.10s =====", "5000 passed, 3 skipped"),
+    ("212 tests completed, 1 failed", "212 tests completed, 1 failed"),
+    ("\t Executed 3 tests, with 0 failures (0 unexpected) in 1.0 (1.1) seconds\n"
+     "\t Executed 9 tests, with 1 failure (0 unexpected) in 1.0 (1.1) seconds\n"
+     "Test run with 0 tests in 0 suites passed after 0.001 seconds.", "Executed 9 tests, with 1 failure"),
+    ("Test run with 12 tests in 2 suites passed after 0.1 seconds.", "Test run with 12 tests in 2 suites passed"),
+    ("copied 3 files", None),
+])
+def test_tally(monkeypatch, tmp_path, log, expected):
+    monkeypatch.setattr(jobq, "JOBS", tmp_path)
+    (tmp_path / "1").mkdir()
+    (tmp_path / "1" / "log").write_text(log + "\n")
+    assert jobq.tally(1) == expected
+
+
+def test_tally_in_status(box):
+    i = box.submit("echo '7 passed in 0.10s'")
+    assert "7 passed" in box("wait", str(i))
+
+
+@pytest.mark.parametrize("task, options, lock", [
+    (":app:connectedDebugAndroidTest", [], "lock android-emulator"),
+    ("connectedCheck", [], "lock android-emulator"),
+    (":app:connectedDebugAndroidTest", ["--lock", "mine"], "lock mine"),
+    (":app:testDebugUnitTest", [], None),
+])
+def test_emulator_lock(box, task, options, lock):
+    i = int(box("run", *options, "--", "true", task).split()[1])
+    assert box.job(i)["key"] == (lock or os.path.realpath(box.tmp))
+
+
 def test_kind_in_status(box):
     i = box.submit("true", "a", "--label", "mine")
     box("wait", str(i))
