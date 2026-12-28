@@ -8,6 +8,7 @@ Here are the utilities:
 
 * synchronize configuration files with a git repo using [`syncfiles.py`](#syncfilespy)
 * find ios simulator files and simplify xcode upgrades from one version to the next, with the [`simctl.py`](#simctlpy) wrapper on `simctl`
+* queue `xcodebuild` and other heavy commands, a few at a time and each on its own simulator, with [`jobq`](#jobq)
 * merge and update new translations with [`genstring.py`](#genstringpy), a wrapper on `genstrings`
 
 # How to install:
@@ -170,6 +171,20 @@ You can list the simulator available with `simctl.py list` which is a simple wra
 The first functionality is the equivalent of get_app_container for older simulator that are no longer available. It finds the app using the needle mechanism.
 
 The key functionality is the `upgrade` command, which will list for the matching simulator the apps it found that can be moved to the newest simulators, along with the command that will execute the upgrade.
+
+
+# jobq
+
+Runs heavy commands a few at a time in the background, so that several sessions or coding agents can build and test on one Mac without killing each other's test runs or overloading it. Each slot has its own simulators, and there is no server to run. Standard library only.
+
+```
+jobq xcode -project A.xcodeproj -scheme A -destination 'platform=iOS Simulator,name=iPhone 17' test
+jobq run -- cmd args
+jobq status
+jobq wait 12
+```
+
+`jobq -h` has all the options, and [designs/jobq.md](designs/jobq.md) explains how it works.
 
 
 # genstrings.py

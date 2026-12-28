@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+"""Job queue for heavy commands on this Mac: a few at a time, in the background, with their logs.
+
+Many agents work in parallel here. Two test runs of one app on the same simulator kill each
+other, and many builds and simulators at once overload the Mac. So jobs wait for one of a few
+slots (2 by default, shared by every kind of job).
+
+    jobq xcode -project A.xcodeproj -scheme A \\
+        -destination 'platform=iOS Simulator,name=iPhone 17' test
+                          queue an xcodebuild command, prints the job number
+    jobq run -- cmd args  queue any other command
+    jobq wait 12          wait for the job (at most 9 minutes, then exit 75: call again)
+    jobq status [12]      the queue and why jobs wait, or one job with its failures
+    jobq log 12           last lines of the log (--errors, -n N, --path)
+    jobq cancel 12        stop a job, or take it out of the queue
+    jobq slots [N]        show or set how many jobs run at once
+
+Options of xcode and run, before the command:
+    --wait                wait as `jobq wait` does
+    --label TEXT          name in the status (default: the scheme or the command)
+    --lock NAME           never at the same time as another job with this name (default: the
+                          build folder for xcode, the current folder for run)
+    --max-minutes N       stop it after N minutes (default 60)
+    --erase               empty the simulator first
+    --device 'iPhone 17'  run only: give it a simulator, as {udid} in the command and $JOBQ_UDID
+
+Each slot has its own simulators, called "jobq-<slot> <device>". For xcode, keep the
+simulator's name in -destination: the slot's own simulator of that type is put in its place.
+Jobs with the same build folder run one after the other: submit the short ones first. To run
+one next to a long one, give it its own -derivedDataPath; it then compiles everything again.
+Don't edit the checkout before the job ends: it uses what is there when it starts, and the
+job says so if the files changed.
+
+wait exits 0 (passed), 1 (failed, cancelled, lost) or 75 (not finished yet).
+
+State is in ~/.local/state/jobq, finished jobs are kept 7 days. There is no server: each job
+has its own small runner process, and a lock held by a dead process is released by the
+system. Standard library only, python 3.9+. Design: designs/jobq.md in
+github.com/roznet/quickutils
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+STATE = Path(os.environ.get("JOBQ_STATE") or Path.home() / ".local/state/jobq")
+JOBS = STATE / "jobs"
+DEFAULT_SLOTS = 2
+KEEP_DAYS = 7
+POLL = float(os.environ.get("JOBQ_POLL") or 2)
+WAIT_SECONDS = 540          # below the 10 minutes an agent's command may take
+NOT_FINISHED = 75
+ACTIVE = ("queued", "running")
+TEST_ACTIONS = {"test", "test-without-building"}
+ERROR_LINE = re.compile(r"error: |: error|\bfailed\b|\*\* .* FAILED|crashed with signal|Restarting after")
+
+
+class Problem(Exception):
+    """Something to tell the user, without a traceback."""
+
+
+# -- files and locks --------------------------------------------------------
+
+def try_lock(path: Path):
+    """An exclusive lock on path as an open file, or None when someone holds it."""
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except BlockingIOError:
+        f.close()
+        return None
+
+
+@contextmanager
+def queue_lock():
+    JOBS.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "queue.lock", "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def job_dir(job_id: int) -> Path:
+    return JOBS / str(job_id)
+
+
+def save(job: dict) -> None:
+    path = job_dir(job["id"]) / "job.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job, indent=1))
+    tmp.replace(path)
+
+
+def load(job_id: int) -> dict:
+    """The job; an active job whose runner is gone comes back as "lost"."""
+    path = job_dir(job_id) / "job.json"
+    try:
+        job = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise Problem(f"no job {job_id} (finished jobs are kept {KEEP_DAYS} days)")
+    if job["state"] in ACTIVE:
+        lock = try_lock(job_dir(job_id) / "alive")
+        if lock:
+            lock.close()
+            job = json.loads(path.read_text())      # it may have finished in between
+            if job["state"] in ACTIVE:
+                job["was"], job["state"] = job["state"], "lost"
+    return job
+
+
+def all_jobs() -> list[dict]:
+    if not JOBS.is_dir():
+        return []
+    ids = sorted(int(p.name) for p in JOBS.iterdir() if p.name.isdigit() and (p / "job.json").exists())
+    return [load(i) for i in ids]
+
+
+def slot_count() -> int:
+    try:
+        return int((STATE / "slots").read_text())
+    except (FileNotFoundError, ValueError):
+        return DEFAULT_SLOTS
+
+
+# -- processes --------------------------------------------------------------
+
+def process_start(pid: int) -> str:
+    """When pid started ("" when it is gone): tells a process from a later one with its number."""
+    return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def still_runs(job: dict) -> bool:
+    """The command of a job outlived its runner (someone killed the runner)."""
+    return bool(job.get("pid")) and process_start(job["pid"]) == job.get("pid_start")
+
+
+def stop_group(proc: subprocess.Popen) -> None:
+    for sig, patience in ((signal.SIGINT, 15), (signal.SIGTERM, 10), (signal.SIGKILL, 10)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            proc.wait(timeout=patience)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+
+
+# -- the queue --------------------------------------------------------------
+
+def may_start(job_id: int, queued: list[tuple[int, str]], running_keys: set[str], free: int) -> bool:
+    """First come, first served; a job whose build folder is in use lets the next ones pass."""
+    taken = set(running_keys)
+    for other, key in sorted(queued):
+        if key in taken:
+            if other == job_id:
+                return False
+            continue
+        if free <= 0:
+            return False
+        if other == job_id:
+            return True
+        taken.add(key)
+        free -= 1
+    return False
+
+
+def active(jobs: list[dict]) -> list[dict]:
+    """The jobs that use a slot: running, or lost while their command still runs."""
+    return [j for j in jobs if j["state"] == "running" or j["state"] == "lost" and still_runs(j)]
+
+
+def waiting_for(job: dict, jobs: list[dict]) -> str:
+    """Why a queued job has not started, by the rules of may_start."""
+    running = active(jobs)
+    queued = [j for j in jobs if j["state"] == "queued"]
+    before = sorted(j["id"] for j in running + [q for q in queued if q["id"] < job["id"]] if j["key"] == job["key"])
+    if before:
+        same = f"same --{job['key']}" if job["key"].startswith("lock ") else \
+            "same build folder" if job["kind"] == "xcode" else "same folder"
+        return f"waiting for job{'s' if len(before) > 1 else ''} {', '.join(map(str, before))} ({same})"
+    if may_start(job["id"], [(j["id"], j["key"]) for j in queued], {j["key"] for j in running},
+                 slot_count() - len(running)):
+        return "about to start"
+    return "waiting for a free slot"
+
+
+def parallel_hint(waiting: list[dict], jobs: list[dict]) -> str:
+    """How to use a free slot when only the build folder holds an xcode job back, else ""."""
+    if slot_count() <= len(active(jobs)):
+        return ""
+    if not any("(same build folder)" in waiting_for(j, jobs) for j in waiting):
+        return ""
+    return ("hint: a slot is free. A job with its own -derivedDataPath doesn't wait for the build folder, but it "
+            "compiles everything again: worth it next to a long job, not for a short one")
+
+
+def take_slot(job: dict):
+    """(slot number, its lock) when it is this job's turn, else None. Call with the queue lock."""
+    jobs = all_jobs()
+    running = active(jobs)
+    free = []
+    for n in range(1, slot_count() + 1):
+        if any(j.get("slot") == n for j in running):
+            continue
+        lock = try_lock(STATE / f"slot-{n}.lock")
+        if lock:
+            free.append((n, lock))
+    # A lowered slot count: jobs in the slots above it still count.
+    room = min(len(free), slot_count() - len(running))
+    queued = [(j["id"], j["key"]) for j in jobs if j["state"] == "queued"]
+    chosen = free[0] if may_start(job["id"], queued, {j["key"] for j in running}, room) else None
+    for item in free:
+        if item is not chosen:
+            item[1].close()
+    return chosen
+
+
+# -- simulators -------------------------------------------------------------
+
+def simctl(*args: str, check: bool = True) -> str:
+    r = subprocess.run(["xcrun", "simctl", *args], capture_output=True, text=True)
+    if check and r.returncode:
+        raise Problem(f"simctl {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def simulators() -> list[dict]:
+    devices = json.loads(simctl("list", "devices", "available", "-j"))["devices"]
+    return [dict(d, runtime=runtime) for runtime, ds in devices.items() for d in ds]
+
+
+def newest_runtime(device: str) -> tuple[str, str]:
+    """(device type, newest runtime that has it) for a name such as "iPhone 17"."""
+    types = json.loads(simctl("list", "devicetypes", "-j"))["devicetypes"]
+    kind = next((t["identifier"] for t in types if t["name"] == device), None)
+    if not kind:
+        # The name of a simulator someone made, e.g. "iPad Pro 13-inch (M5)" of the 12GB type.
+        kind = next((d["deviceTypeIdentifier"] for d in simulators() if d["name"] == device), None)
+    if not kind:
+        raise Problem(f"no simulator type or simulator called {device!r} (xcrun simctl list devicetypes)")
+    runtimes = [r for r in json.loads(simctl("list", "runtimes", "-j"))["runtimes"]
+                if r["isAvailable"] and any(t["identifier"] == kind for t in r["supportedDeviceTypes"])]
+    if not runtimes:
+        raise Problem(f"no installed runtime for {device!r}")
+    best = max(runtimes, key=lambda r: [int(x) for x in re.findall(r"\d+", r["version"])])
+    return kind, best["identifier"]
+
+
+def slot_simulator(slot: int, device: str) -> str:
+    """The slot's simulator for a device type, created when missing or on an older iOS."""
+    name = f"jobq-{slot} {device}"
+    kind, runtime = newest_runtime(device)
+    for d in simulators():
+        if d["name"] == name and d["runtime"] == runtime:
+            return d["udid"]
+    return simctl("create", name, kind, runtime).strip()
+
+
+def prepare(slot: int, udids: list[str], erase: bool) -> None:
+    """Boot the job's simulators without the apps of earlier jobs, shut the slot's others."""
+    for d in simulators():
+        if d["name"].startswith(f"jobq-{slot} ") and d["state"] != "Shutdown" \
+                and (erase or d["udid"] not in udids):
+            simctl("shutdown", d["udid"], check=False)
+    for udid in udids:
+        if erase:
+            simctl("erase", udid)
+        simctl("bootstatus", udid, "-b")
+        listed = subprocess.run(["plutil", "-convert", "json", "-o", "-", "-"], capture_output=True,
+                                text=True, input=simctl("listapps", udid)).stdout
+        for bundle, app in json.loads(listed or "{}").items():
+            if app.get("ApplicationType") == "User":
+                simctl("uninstall", udid, bundle, check=False)
+
+
+# -- the xcodebuild command -------------------------------------------------
+
+def option(cmd: list[str], name: str) -> str | None:
+    return cmd[cmd.index(name) + 1] if name in cmd[:-1] else None
+
+
+def destination_device(value: str) -> str | None:
+    """The simulator name in a -destination; None for a Mac, a real device or a generic one."""
+    fields = dict(p.split("=", 1) for p in value.split(",") if "=" in p)
+    if value.startswith("generic/"):
+        return None
+    if "id" in fields:
+        if any(d["udid"] == fields["id"] for d in simulators()):
+            raise Problem("give the simulator by name, not by id: the job gets its slot's own simulator "
+                          "of that type (a command that needs one particular simulator: jobq run --device)")
+        return None
+    if "Simulator" not in fields.get("platform", ""):
+        return None
+    if fields.get("OS", "latest") != "latest":
+        raise Problem("OS= is not supported: the slots' simulators are on the newest iOS")
+    if "name" not in fields:
+        raise Problem(f"no simulator name in -destination {value!r}")
+    return fields["name"]
+
+
+def check_xcodebuild(cmd: list[str]) -> tuple[list[str], bool]:
+    """(simulator names used, it runs tests)."""
+    if cmd and os.path.basename(cmd[0]) == "xcodebuild":
+        raise Problem("leave out `xcodebuild`: jobq xcode <its arguments>")
+    values = [cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a == "-destination"]
+    tests = bool(TEST_ACTIONS & set(cmd))
+    if tests and not values:
+        raise Problem("no -destination: give one, e.g. 'platform=iOS Simulator,name=iPhone 17' or 'platform=macOS'")
+    devices = [destination_device(v) for v in values]
+    return list(dict.fromkeys(d for d in devices if d)), tests
+
+
+def build_command(job: dict, udids: dict[str, str]) -> list[str]:
+    if job["kind"] == "run":
+        first = next(iter(udids.values()), "")
+        return [a.replace("{udid}", first) for a in job["cmd"]]
+    cmd = list(job["cmd"])
+    for i, a in enumerate(cmd[:-1]):
+        if a == "-destination":
+            device = destination_device(cmd[i + 1])
+            if device:
+                cmd[i + 1] = f"platform=iOS Simulator,id={udids[device]}" if "iOS" in cmd[i + 1] \
+                    else f"id={udids[device]}"
+    if job["tests"]:
+        if "-resultBundlePath" not in cmd:
+            cmd += ["-resultBundlePath", job["bundle"]]
+        # Tests that run in parallel clone the simulator: without a limit one job starts many.
+        if job["devices"] and not any(a.startswith(("-parallel-testing", "-maximum-parallel", "-maximum-concurrent"))
+                                      for a in cmd):
+            cmd += ["-maximum-parallel-testing-workers", "2"]
+    return ["xcodebuild", *cmd]
+
+
+def build_key(cmd: list[str], cwd: str) -> str:
+    """What two jobs may not share at the same time: the build folder, or the project it follows from."""
+    path = option(cmd, "-derivedDataPath") or option(cmd, "-workspace") or option(cmd, "-project") or "."
+    return os.path.realpath(os.path.join(cwd, path))
+
+
+def source_state(cwd: str) -> str:
+    """Fingerprint of the checkout: commit, changes, and new files. "" outside git."""
+    def git(*args: str) -> bytes:
+        return subprocess.run(["git", "-C", cwd, *args], capture_output=True).stdout
+    top = git("rev-parse", "--show-toplevel").decode().strip()
+    if not top:
+        return ""
+    cwd = top
+    h = hashlib.sha1(git("rev-parse", "HEAD") + git("diff", "HEAD", "--no-ext-diff", "--binary"))
+    for name in git("ls-files", "-o", "-z", "--exclude-standard").split(b"\0"):
+        if name and b".xcresult/" not in name:
+            try:
+                s = os.stat(os.path.join(top.encode(), name))
+                h.update(name + f"{s.st_size} {s.st_mtime_ns}".encode())
+            except OSError:
+                pass
+    return h.hexdigest()
+
+
+# -- running a job ----------------------------------------------------------
+
+def submit(args: argparse.Namespace, kind: str, cmd: list[str]) -> int:
+    if os.environ.get("JOBQ_JOB"):
+        raise Problem("already inside a jobq job: run the command directly")
+    if not cmd:
+        raise Problem(f"no command: jobq {kind} -h")
+    cwd = os.getcwd()
+    if kind == "run":
+        devices, tests = [args.device] if args.device else [], False
+        if not devices and any("{udid}" in a for a in cmd):
+            raise Problem("{udid} needs --device")
+    else:
+        devices, tests = check_xcodebuild(cmd)
+    for d in devices:
+        newest_runtime(d)       # a wrong name fails now, not when its turn comes
+    label = args.label or option(cmd, "-scheme") or os.path.basename(cmd[0])
+    source = source_state(cwd)
+    with queue_lock():
+        prune()
+        ids = [int(p.name) for p in JOBS.iterdir() if p.name.isdigit()]
+        counter = STATE / "last-id"
+        last = int(counter.read_text()) if counter.exists() else 0
+        job_id = max([last, *ids]) + 1
+        counter.write_text(str(job_id))
+        folder = job_dir(job_id)
+        folder.mkdir()
+        given = option(cmd, "-resultBundlePath")
+        bundle = os.path.join(cwd, given) if given else str(folder / "result.xcresult")
+        job = {"id": job_id, "state": "queued", "kind": kind, "label": label, "cwd": cwd, "cmd": cmd,
+               "devices": devices, "tests": tests, "bundle": bundle if tests else None,
+               "key": f"lock {args.lock}" if args.lock else
+               build_key(cmd, cwd) if kind == "xcode" else os.path.realpath(cwd),
+               "erase": args.erase, "max_minutes": args.max_minutes, "submitted": time.time(),
+               "source": source}
+        (folder / "log").touch()
+        # The runner inherits this lock, so the job is never seen without a living runner.
+        alive = try_lock(folder / "alive")
+        save(job)
+        with open(folder / "runner.log", "w") as out:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "_run", str(job_id), str(alive.fileno())],
+                             stdin=subprocess.DEVNULL, stdout=out, stderr=out, pass_fds=[alive.fileno()],
+                             start_new_session=True)
+        alive.close()
+    ahead = sum(j["state"] == "queued" for j in all_jobs() if j["id"] < job_id)
+    print(f"job {job_id} queued ({label}), {ahead} waiting before it, {slot_count()} slots\n"
+          f"  jobq wait {job_id}     jobq log {job_id}     don't edit {cwd} until it ends", flush=True)
+    return wait([job_id], WAIT_SECONDS) if args.wait else 0
+
+
+def prune() -> None:
+    limit = time.time() - KEEP_DAYS * 86400
+    for job in all_jobs():
+        if job["state"] not in ACTIVE and not still_runs(job) and job.get("ended", job["submitted"]) < limit:
+            shutil.rmtree(job_dir(job["id"]), ignore_errors=True)
+
+
+def run(job_id: int, alive_fd: int) -> None:
+    """The runner: wait for a slot, run the command, record the result."""
+    os.set_inheritable(alive_fd, False)     # held until this process ends
+    job = load_own(job_id)
+    cancelled = job_dir(job_id) / "cancel"
+
+    def finish(state: str, **more) -> None:
+        job.update(state=state, ended=time.time(), **more)
+        save(job)
+
+    def on_term(*_):
+        cancelled.touch()
+    signal.signal(signal.SIGTERM, on_term)
+
+    slot = None
+    while slot is None:
+        if cancelled.exists():
+            return finish("cancelled")
+        with queue_lock():
+            slot = take_slot(job)
+            if slot:
+                job.update(state="running", slot=slot[0], started=time.time())
+                save(job)
+        if slot is None:
+            time.sleep(POLL)
+
+    log = open(job_dir(job_id) / "log", "a", buffering=1)
+    try:
+        udids = {d: slot_simulator(slot[0], d) for d in job["devices"]}
+        if udids and (job["tests"] or job["kind"] == "run"):
+            log.write(f"jobq: preparing {', '.join(udids)} in slot {slot[0]}\n")
+            prepare(slot[0], list(udids.values()), job["erase"])
+        cmd = build_command(job, udids)
+        if job["source"] and source_state(job["cwd"]) != job["source"]:
+            job["changed"] = "between submit and start"
+        log.write(f"jobq: {' '.join(cmd)}\n")
+        env = dict(os.environ, JOBQ_JOB=str(job_id), JOBQ_UDID=next(iter(udids.values()), ""))
+        proc = subprocess.Popen(cmd, cwd=job["cwd"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                env=env, start_new_session=True)
+    except (Problem, OSError, ValueError) as e:
+        log.write(f"jobq: error: {e}\n")
+        return finish("error", why=str(e))
+    job.update(pid=proc.pid, pid_start=process_start(proc.pid), udids=udids)
+    save(job)
+
+    limit = time.time() + job["max_minutes"] * 60
+    why = None
+    while proc.poll() is None:
+        if cancelled.exists():
+            why = "cancelled"
+        elif time.time() > limit:
+            why = f"stopped after {job['max_minutes']:g} minutes (--max-minutes)"
+        if why:
+            log.write(f"jobq: {why}\n")
+            stop_group(proc)
+            break
+        time.sleep(min(POLL, 1))
+    if job["source"] and "changed" not in job and source_state(job["cwd"]) != job["source"]:
+        job["changed"] = "while it ran"
+    state = "cancelled" if why == "cancelled" else "passed" if proc.returncode == 0 and not why else "failed"
+    finish(state, exit=proc.returncode, why=why, summary=test_summary(job["bundle"]))
+
+
+def load_own(job_id: int) -> dict:
+    return json.loads((job_dir(job_id) / "job.json").read_text())
+
+
+def test_summary(bundle: str | None) -> dict | None:
+    if not bundle or not os.path.exists(bundle):
+        return None
+    r = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", bundle],
+                       capture_output=True, text=True)
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        return None
+    return {"passed": d.get("passedTests"), "failed": d.get("failedTests"), "skipped": d.get("skippedTests"),
+            "failures": [[f.get("testIdentifierString") or f.get("testName", "?"), f.get("failureText", "")]
+                         for f in d.get("testFailures", [])]}
+
+
+# -- what the user sees -----------------------------------------------------
+
+def span(seconds: float) -> str:
+    s = int(max(seconds, 0))
+    return f"{s}s" if s < 60 else f"{s // 60}m{s % 60:02}s" if s < 3600 else f"{s // 3600}h{s % 3600 // 60:02}m"
+
+
+def headline(job: dict) -> str:
+    now = time.time()
+    if job["state"] == "queued":
+        when = f"for {span(now - job['submitted'])}"
+    elif job["state"] == "running":
+        idle = now - (job_dir(job["id"]) / "log").stat().st_mtime
+        when = f"for {span(now - job['started'])} in slot {job['slot']}" + (
+            f", no output for {span(idle)}" if idle > 60 else "")
+    elif "ended" in job:
+        when = f"{span(now - job['ended'])} ago" + (
+            f", took {span(job['ended'] - job['started'])}" if "started" in job else "")
+    else:
+        when = "its runner was killed" + (", the command still runs" if still_runs(job) else "")
+    text = f"job {job['id']} {job['state']} {when}: {job['label']}"
+    s = job.get("summary")
+    if s:
+        text += f", {s['passed']} passed, {s['failed']} failed, {s['skipped']} skipped"
+    return text
+
+
+def details(job: dict) -> str:
+    lines = [headline(job)]
+    if job["state"] == "queued":
+        jobs = all_jobs()
+        lines.append(f"  {waiting_for(job, jobs)}")
+        hint = parallel_hint([job], jobs)
+        if hint:
+            lines.append(f"  {hint}")
+    if job.get("why"):
+        lines.append(f"  {job['why']}")
+    if job.get("changed"):
+        lines.append(f"  WARNING: files in the checkout changed {job['changed']}, "
+                     "so this may not be the code you submitted")
+    failures = (job.get("summary") or {}).get("failures", [])
+    lines += [f"  FAILED {name}: {' '.join(text.split())[:300]}" for name, text in failures[:20]]
+    if len(failures) > 20:
+        lines.append(f"  ... and {len(failures) - 20} more")
+    if job["state"] in ("failed", "error", "lost") and not failures:
+        lines += [f"  {line}" for line in error_lines(job["id"])[-10:]]
+    lines += [f"  folder {job['cwd']}", f"  log    {job_dir(job['id']) / 'log'}"]
+    if job.get("bundle") and os.path.exists(job["bundle"]):
+        lines.append(f"  result {job['bundle']}")
+    return "\n".join(lines)
+
+
+def error_lines(job_id: int) -> list[str]:
+    with open(job_dir(job_id) / "log", errors="replace") as f:
+        return list(dict.fromkeys(line.rstrip()[:400] for line in f if ERROR_LINE.search(line)))
+
+
+def outside_jobs(jobs: list[dict]) -> list[str]:
+    """xcodebuild processes that jobq did not start."""
+    ours = {j.get("pid") for j in jobs}
+    out = subprocess.run(["ps", "-axo", "pid=,pgid=,command="], capture_output=True, text=True).stdout
+    found = []
+    for line in out.splitlines():
+        pid, pgid, command = line.split(None, 2)
+        if re.match(r"\S*/usr/bin/xcodebuild\s", command) and int(pgid) not in ours:
+            scheme = re.search(r"-scheme (\S+)", command)
+            found.append(f"{pid} ({scheme.group(1) if scheme else '?'})")
+    return found
+
+
+def status(job_id: int | None, as_json: bool) -> int:
+    if job_id is not None:
+        job = load(job_id)
+        print(json.dumps(job, indent=1) if as_json else details(job))
+        return 0
+    jobs = all_jobs()
+    if as_json:
+        print(json.dumps(jobs, indent=1))
+        return 0
+    running = active(jobs)
+    queued = [j for j in jobs if j["state"] == "queued"]
+    print(f"{len(running)} of {slot_count()} slots in use, {len(queued)} waiting, "
+          f"load {os.getloadavg()[0]:.0f} on {os.cpu_count()} cores")
+    for j in running:
+        print(f"  {headline(j)}  [{j['cwd']}]")
+    for j in queued:
+        print(f"  {headline(j)}, {waiting_for(j, jobs)}  [{j['cwd']}]")
+    hint = parallel_hint(queued, jobs)
+    if hint:
+        print(hint)
+    outside = outside_jobs(jobs)
+    if outside:
+        print(f"outside jobq: xcodebuild {', '.join(outside)}")
+    done = [j for j in jobs if j not in running and j not in queued][-8:]
+    if done:
+        print("finished:")
+        for j in reversed(done):
+            print(f"  {headline(j)}")
+    return 0
+
+
+def wait(ids: list[int], timeout: float) -> int:
+    limit = time.time() + timeout if timeout else float("inf")
+    left, failed = list(ids), False
+    while left:
+        for i in list(left):
+            job = load(i)
+            if job["state"] not in ACTIVE:
+                print(details(job), flush=True)
+                failed |= job["state"] != "passed"
+                left.remove(i)
+        if left and time.time() >= limit:
+            for i in left:
+                print(headline(load(i)))
+            print(f"not finished yet: jobq wait {' '.join(map(str, left))}")
+            return NOT_FINISHED
+        if left:
+            time.sleep(min(POLL, max(limit - time.time(), 0.05)))
+    return 1 if failed else 0
+
+
+def show_log(args: argparse.Namespace) -> int:
+    load(args.job)
+    path = job_dir(args.job) / "log"
+    if args.path:
+        print(path)
+    else:
+        with open(path, errors="replace") as f:
+            lines = error_lines(args.job) if args.errors else f.read().splitlines()
+        print("\n".join(lines[-args.lines:]))
+    return 0
+
+
+def cancel(job_id: int, force: bool) -> int:
+    job = load(job_id)
+    if job["state"] not in ACTIVE:
+        print(headline(job))
+        return 0
+
+    def top(path: str) -> str:
+        r = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        return r.stdout.strip() or os.path.realpath(path)
+    if not force and top(job["cwd"]) != top(os.getcwd()):
+        raise Problem(f"job {job_id} was submitted from {job['cwd']}, probably by someone else "
+                      "(--force to stop it anyway)")
+    (job_dir(job_id) / "cancel").touch()
+    limit = time.time() + 45
+    while job["state"] in ACTIVE and time.time() < limit:
+        time.sleep(0.3)
+        job = load(job_id)
+    print(headline(job))
+    return 0 if job["state"] not in ACTIVE else 1
+
+
+def set_slots(n: int | None) -> int:
+    if n is not None:
+        if not 1 <= n <= 8:
+            raise Problem("between 1 and 8 slots")
+        with queue_lock():
+            (STATE / "slots").write_text(str(n))
+    print(f"{slot_count()} slots")
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="jobq", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="action", required=True, metavar="command")
+    for name in ("xcode", "run"):
+        s = sub.add_parser(name)
+        s.add_argument("--label")
+        s.add_argument("--lock")
+        s.add_argument("--max-minutes", type=float, default=60)
+        s.add_argument("--erase", action="store_true")
+        s.add_argument("--wait", action="store_true")
+        if name == "run":
+            s.add_argument("--device")
+    s = sub.add_parser("wait")
+    s.add_argument("jobs", type=int, nargs="+")
+    s.add_argument("--timeout", type=float, default=WAIT_SECONDS, help="seconds, 0 for no limit")
+    s = sub.add_parser("status")
+    s.add_argument("job", type=int, nargs="?")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("log")
+    s.add_argument("job", type=int)
+    s.add_argument("--errors", action="store_true")
+    s.add_argument("--path", action="store_true")
+    s.add_argument("-n", "--lines", type=int, default=40)
+    s = sub.add_parser("cancel")
+    s.add_argument("job", type=int)
+    s.add_argument("--force", action="store_true")
+    s = sub.add_parser("slots")
+    s.add_argument("n", type=int, nargs="?")
+    return p
+
+
+def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
+    """jobq's own options come first and start with two dashes; the rest is the command."""
+    i = 1
+    while i < len(argv) and argv[i].startswith("--") and argv[i] != "--" or i < len(argv) and argv[i] == "-h":
+        i += 2 if argv[i] in ("--label", "--lock", "--max-minutes", "--device") else 1
+    return argv[:i], argv[i + 1:] if argv[i:i + 1] == ["--"] else argv[i:]
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["_run"]:
+        run(int(argv[1]), int(argv[2]))
+        return 0
+    cmd: list[str] = []
+    if argv[:1] in (["xcode"], ["run"]):
+        argv, cmd = split_command(argv)
+    args = parser().parse_args(argv)
+    if args.action in ("xcode", "run"):
+        return submit(args, args.action, cmd)
+    if args.action == "wait":
+        return wait(args.jobs, args.timeout)
+    if args.action == "status":
+        return status(args.job, args.json)
+    if args.action == "log":
+        return show_log(args)
+    if args.action == "cancel":
+        return cancel(args.job, args.force)
+    return set_slots(args.n)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Problem as e:
+        print(f"jobq: {e}", file=sys.stderr)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        sys.exit(130)
