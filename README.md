@@ -9,6 +9,7 @@ Here are the utilities:
 * synchronize configuration files with a git repo using [`syncfiles.py`](#syncfilespy)
 * find ios simulator files and simplify xcode upgrades from one version to the next, with the [`simctl.py`](#simctlpy) wrapper on `simctl`
 * queue `xcodebuild` and other heavy commands, a few at a time and each on its own simulator, with [`jobq`](#jobq)
+* stage App Store and Google Play releases with [`asc.py` and `play.py`](#ascpy-and-playpy)
 * merge and update new translations with [`genstring.py`](#genstringpy), a wrapper on `genstrings`
 
 # How to install:
@@ -186,6 +187,22 @@ jobq wait 12
 
 `jobq -h` has all the options, and [designs/jobq.md](designs/jobq.md) explains how it works.
 
+
+# asc.py and play.py
+
+Drive the release of an app over the stores' APIs, one copy for all apps:
+
+- `asc.py`: App Store Connect. `status`, `latest-build`, `stage` (version, What's New, upload, wait, attach the build,
+  screenshots) and `submit`, which ships only the version and build it is given.
+- `play.py`: Google Play. `status`, `upload`, `promote`, `rollout`, `listing`, `testers`. Production needs
+  `--yes-production`.
+
+Run them from the app's checkout: what is specific to an app (bundle ids, platforms, package, which env files hold the
+credentials) is in a `release.toml` at its root. `asc.py --help` and `play.py --help` have the format, the credentials and
+examples. Commands that write take `--dry-run`.
+
+They need [`uv`](https://docs.astral.sh/uv/), which installs the pinned libraries named at the top of each script on the
+first run.
 
 # genstrings.py
 
