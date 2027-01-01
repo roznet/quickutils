@@ -293,6 +293,52 @@ def test_changed_source(box):
     assert "WARNING" in box("wait", str(changed))
 
 
+def test_another_repo_inside_is_not_a_change(box):
+    repo = box.tmp / "repo"
+    repo.mkdir()
+    git = "git -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null"
+    subprocess.run(f"{git} init -q && echo 1 > f && {git} add f && {git} commit -qm x", shell=True, cwd=repo, check=True)
+    worktree = box.submit("sleep 0.3; git worktree add -q --detach .claude/worktrees/w && touch .claude/worktrees/w/new",
+                          "repo")
+    assert "WARNING" not in box("wait", str(worktree))
+    new_file = box.submit("sleep 0.3; mkdir -p .claude/x && touch .claude/x/new", "repo")
+    assert "WARNING" in box("wait", str(new_file))
+
+
+def fake_xcresulttool(monkeypatch, tests):
+    monkeypatch.setattr(jobq.subprocess, "run",
+                        lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, json.dumps(tests), ""))
+
+
+def test_skip_reasons(monkeypatch):
+    def case(name, result, *children):
+        return {"nodeType": "Test Case", "nodeIdentifier": name, "name": name, "result": result, "children": children}
+    message = {"nodeType": "Skip Message", "name": "Test skipped - Signed in on this simulator"}
+    suite = {"nodeType": "Test Suite", "name": "S", "result": "Passed", "children": [
+        case("S/a()", "Skipped", message), case("S/b()", "Passed"), case("S/c()", "Skipped")]}
+    fake_xcresulttool(monkeypatch, {"testNodes": [{"nodeType": "Test Plan", "children": [suite]}]})
+    assert jobq.skips("x") == [["S/a()", "Signed in on this simulator"], ["S/c()", ""]]
+
+
+@pytest.mark.parametrize("state, passed, failed, skips, warns", [
+    ("passed", 0, 0, [["S/a()", "Signed in"]], True),
+    ("passed", 0, 0, [], True),
+    ("passed", 3, 0, [["S/a()", "Signed in"]], False),
+    ("failed", 0, 0, [], False),            # a build that failed says so itself
+])
+def test_a_run_of_nothing_is_not_a_quiet_pass(monkeypatch, tmp_path, state, passed, failed, skips, warns):
+    monkeypatch.setattr(jobq, "JOBS", tmp_path)
+    (tmp_path / "7").mkdir()
+    (tmp_path / "7" / "log").write_text("")
+    job = {"id": 7, "state": state, "kind": "xcode", "cmd": ["test"], "label": "A", "ended": 0, "cwd": "/a",
+           "summary": {"passed": passed, "failed": failed, "skipped": len(skips), "skips": skips, "failures": []}}
+    text = jobq.details(job)
+    assert ("WARNING: no test ran" in text) == ("NO TEST RAN" in text) == warns
+    assert ("SKIPPED S/a(): Signed in" in text) == bool(skips)
+    del job["summary"]["skips"]             # a job recorded by an older version
+    assert "SKIPPED" not in jobq.details(job)
+
+
 def test_no_job_inside_a_job(box):
     i = box.submit(f"{sys.executable} {SCRIPT} run -- true")
     assert box.job(i) and "already inside" in box("wait", str(i), code=1) + box("log", str(i))

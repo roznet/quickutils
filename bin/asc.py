@@ -1056,6 +1056,14 @@ def sync_screenshots(asc: Asc, version_id: str, local: dict[str, list[Path]],
 # --- Archive upload ----------------------------------------------------------
 
 
+def masked(config: AscConfig, text: str) -> str:
+    """`text` without the key's path and IDs: not secrets, but output gets pasted in public issues."""
+    for value, name in ((str(config.key_path), "<ASC_KEY_P8_PATH>"), (config.key_id, "<ASC_KEY_ID>"),
+                        (config.issuer_id, "<ASC_ISSUER_ID>")):
+        text = text.replace(value, name)
+    return text
+
+
 def upload_archive(config: AscConfig, archive: Path, dry_run: bool = False) -> None:
     """Export and upload an .xcarchive to App Store Connect via xcodebuild.
 
@@ -1098,7 +1106,7 @@ def upload_archive(config: AscConfig, archive: Path, dry_run: bool = False) -> N
             "-allowProvisioningUpdates",
         ]
         if dry_run:
-            print("[dry-run] " + " ".join(cmd))
+            print("[dry-run] " + masked(config, " ".join(cmd)))
             print("[dry-run] exportOptions.plist:")
             print(plistlib.dumps(options).decode())
             return
@@ -1111,7 +1119,8 @@ def upload_archive(config: AscConfig, archive: Path, dry_run: bool = False) -> N
         print(f"Uploading {archive.name} …  (this takes several minutes)")
         result = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if result.returncode != 0:
-            tail = (result.stdout or "")[-3000:] + (result.stderr or "")[-3000:]
+            # Masked before it is cut, as the cut could leave part of a value. xcodebuild echoes its command.
+            tail = masked(config, result.stdout or "")[-3000:] + masked(config, result.stderr or "")[-3000:]
             _fail(f"xcodebuild -exportArchive failed:\n{tail}")
         print("Upload accepted by App Store Connect. Apple now processes the build.")
 

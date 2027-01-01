@@ -380,7 +380,8 @@ def source_state(cwd: str) -> str:
     cwd = top
     h = hashlib.sha1(git("rev-parse", "HEAD") + git("diff", "HEAD", "--no-ext-diff", "--binary"))
     for name in git("ls-files", "-o", "-z", "--exclude-standard").split(b"\0"):
-        if name and b".xcresult/" not in name:
+        # A name with a final / is another repo inside this one, such as a worktree in .claude/worktrees.
+        if name and b".xcresult/" not in name and not name.endswith(b"/"):
             try:
                 s = os.stat(os.path.join(top.encode(), name))
                 h.update(name + f"{s.st_size} {s.st_mtime_ns}".encode())
@@ -538,8 +539,30 @@ def test_summary(bundle: str | None) -> dict | None:
     except ValueError:
         return None
     return {"passed": d.get("passedTests"), "failed": d.get("failedTests"), "skipped": d.get("skippedTests"),
+            "skips": skips(bundle) if d.get("skippedTests") else [],
             "failures": [[f.get("testIdentifierString") or f.get("testName", "?"), f.get("failureText", "")]
                          for f in d.get("testFailures", [])]}
+
+
+def skips(bundle: str) -> list[list[str]]:
+    """[test, reason] of each skipped test."""
+    r = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", bundle],
+                       capture_output=True, text=True)
+    try:
+        nodes = json.loads(r.stdout).get("testNodes", [])
+    except ValueError:
+        return []
+    found = []
+    while nodes:
+        node = nodes.pop(0)
+        children = node.get("children", [])
+        if node.get("nodeType") == "Test Case" and node.get("result") == "Skipped":
+            reasons = [c.get("name", "") for c in children if c.get("nodeType") == "Skip Message"]
+            found.append([node.get("nodeIdentifier") or node.get("name", "?"),
+                          "; ".join(reasons).removeprefix("Test skipped - ")])
+        else:
+            nodes = children + nodes
+    return found
 
 
 # -- what the user sees -----------------------------------------------------
@@ -561,6 +584,11 @@ def kind(job: dict) -> str:
     return " ".join([a for a in actions if a != "clean"] or actions) or "build"     # xcodebuild's default
 
 
+def nothing_ran(summary: dict) -> bool:
+    """A test job without a single result. xcodebuild calls it a success."""
+    return summary.get("passed") == 0 and summary.get("failed") == 0
+
+
 def headline(job: dict) -> str:
     now = time.time()
     if job["state"] == "queued":
@@ -578,6 +606,8 @@ def headline(job: dict) -> str:
     s = job.get("summary")
     if s:
         text += f", {s['passed']} passed, {s['failed']} failed, {s['skipped']} skipped"
+        if job["state"] == "passed" and nothing_ran(s):
+            text += " (NO TEST RAN)"
     elif job.get("tally"):
         text += f", {job['tally']}"
     return text
@@ -596,7 +626,15 @@ def details(job: dict) -> str:
     if job.get("changed"):
         lines.append(f"  WARNING: files in the checkout changed {job['changed']}, "
                      "so this may not be the code you submitted")
-    failures = (job.get("summary") or {}).get("failures", [])
+    summary = job.get("summary") or {}
+    if job["state"] == "passed" and nothing_ran(summary):
+        lines.append("  WARNING: no test ran, so this proves nothing: "
+                     + ("all were skipped" if summary["skipped"] else "check -only-testing and the scheme"))
+    skipped = summary.get("skips", [])
+    lines += [f"  SKIPPED {name}: {' '.join(text.split())[:300]}" for name, text in skipped[:10]]
+    if len(skipped) > 10:
+        lines.append(f"  ... and {len(skipped) - 10} more")
+    failures = summary.get("failures", [])
     lines += [f"  FAILED {name}: {' '.join(text.split())[:300]}" for name, text in failures[:20]]
     if len(failures) > 20:
         lines.append(f"  ... and {len(failures) - 20} more")

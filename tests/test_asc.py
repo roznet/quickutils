@@ -186,6 +186,25 @@ def test_stage_changes_nothing_when_a_local_file_is_wrong(repo, monkeypatch, ext
     assert run.sent == []
 
 
+def test_upload_never_prints_the_key(repo, monkeypatch, capsys):
+    archive = repo / "A.xcarchive"
+    archive.mkdir()
+    monkeypatch.setenv("ASC_KEY_ID", "ABCDE67890")
+    monkeypatch.setenv("ASC_ISSUER_ID", "1234-issuer")
+    cfg = config(repo)
+    asc.upload_archive(cfg, archive, dry_run=True)
+    dry = capsys.readouterr().out
+
+    def refuse(cmd, **_):       # xcodebuild starts its output with its own command line
+        return asc.subprocess.CompletedProcess(cmd, 1, " ".join(cmd), "no profile")
+    monkeypatch.setattr(asc.subprocess, "run", refuse)
+    with pytest.raises(SystemExit, match="no profile") as failure:
+        asc.upload_archive(cfg, archive)
+    for text in (dry, str(failure.value)):
+        assert "<ASC_KEY_ID>" in text and "<ASC_ISSUER_ID>" in text and "<ASC_KEY_P8_PATH>" in text
+        assert not any(v in text for v in ("ABCDE67890", "1234-issuer", str(cfg.key_path)))
+
+
 def test_screenshots_are_refused_for_the_mac(repo, monkeypatch):
     with pytest.raises(SystemExit):
         run(repo, monkeypatch, "screenshots", "--app", "desk")

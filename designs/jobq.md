@@ -45,7 +45,10 @@ without dependencies, so copying it works too.
   are uninstalled before each job; the keychain and settings stay unless `--erase`.
 - Tests get `-maximum-parallel-testing-workers 2` unless the command sets its own: parallel testing clones the
   simulator, so one job could start five.
-- Files changed between submit and end give a WARNING on the job: the result may not be of the code submitted.
+- Files changed between submit and end give a WARNING on the job: the result may not be of the code submitted. Another
+  repo inside the checkout (a worktree in `.claude/worktrees`) doesn't count.
+- **Skipped tests are listed with their reason**, and a test job where none passed or failed gets a WARNING and
+  `NO TEST RAN`. It still counts as passed (exit 0), as for xcodebuild: a job may skip everything on purpose.
 
 ## Decisions
 - **One set of slots for every kind of job**, since they compete for the same CPU. Add separate pools only when a kind
