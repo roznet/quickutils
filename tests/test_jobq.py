@@ -211,6 +211,31 @@ def test_kind_in_status(box):
     assert ": [run: sh -c true] mine" in box("status")
 
 
+IOSTAT = """      cpu    load average
+ us sy id   1m   5m   15m
+ 10  6 84  69.81 94.69 61.03
+ 21 11 {idle}  69.81 94.69 61.03
+"""
+SWAP = "total = 3072.00M  used = {}M  free = 1536.00M  (encrypted)\n"
+
+
+@pytest.mark.parametrize("iostat, memory, swap, expected", [
+    (IOSTAT.format(idle=69), "67\n", SWAP.format("0.25"), ", CPU 69% idle, memory 67% free"),   # the second sample
+    (IOSTAT.format(idle=" 0"), "8\n", SWAP.format("1536.00"), ", CPU 0% idle, memory 8% free, swap 1.5 GB"),
+    ("", "67\n", "", ", memory 67% free"),
+    (None, None, None, ""),                                             # no such commands
+])
+def test_machine(monkeypatch, iostat, memory, swap, expected):
+    def run(cmd, **_):
+        out = {"iostat": iostat, "kern.memorystatus_level": memory, "vm.swapusage": swap}[
+            cmd[0] if cmd[0] == "iostat" else cmd[-1]]
+        if out is None:
+            raise FileNotFoundError(cmd[0])
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(jobq.subprocess, "run", run)
+    assert jobq.machine() == expected
+
+
 def test_wait_timeout(box):
     i = box.submit("sleep 20")
     assert "not finished yet" in box("wait", str(i), "--timeout", "0.5", code=75)

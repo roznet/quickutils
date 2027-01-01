@@ -33,6 +33,10 @@ without dependencies, so copying it works too.
   slot. It reuses `may_start`, so a change to the order rules must keep the two in step.
 - **Each status line has the kind of job** (`kind`): the xcodebuild action, or the start of the command for `run`.
   passed/failed is the command's exit code; test counts come from the result bundle for `xcode`, from the log for `run`.
+- **The first status line has CPU idle and memory free** (`machine`), and swap once 100 MB is used, not the load average: load counts waiting threads, so
+  two jobs starting simulators show 140 on 18 cores while the CPU is half idle. Idle is a 1 second `iostat` sample, so
+  `jobq status` takes a second longer. Memory free is the
+  percentage of `memory_pressure`. Worrying: idle near 0% for many minutes, memory under 10-20%, or swap that grows.
 - **Several jobs of one checkout run one after the other**, as they share a build folder: submit the short ones first. A
   job with its own `-derivedDataPath` can run next to a long one, but compiles everything again. `jobq status` gives this
   hint (`parallel_hint`) when a slot is free and only the build folder holds an xcode job back.

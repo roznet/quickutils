@@ -626,6 +626,28 @@ def outside_jobs(jobs: list[dict]) -> list[str]:
     return found
 
 
+def machine() -> str:
+    """How busy the Mac is, e.g. ", CPU 49% idle, memory 67% free"; what can't be read is left out."""
+    def output(*cmd: str) -> str:
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+    text = ""
+    # Two samples, as the first is the average since boot. Last line: us sy id, then the load averages.
+    cpu = output("iostat", "-n", "0", "-c", "2", "-w", "1").splitlines()
+    idle = re.match(r"\s*\d+\s+\d+\s+(\d+)\s", cpu[-1]) if cpu else None
+    if idle:
+        text += f", CPU {idle.group(1)}% idle"
+    memory = output("sysctl", "-n", "kern.memorystatus_level").strip()      # as memory_pressure shows it
+    if memory.isdigit():
+        text += f", memory {memory}% free"
+    swap = re.search(r"used = ([\d.]+)M", output("sysctl", "-n", "vm.swapusage"))
+    if swap and float(swap.group(1)) >= 100:        # normally there is none
+        text += f", swap {float(swap.group(1)) / 1024:.1f} GB"
+    return text
+
+
 def status(job_id: int | None, as_json: bool) -> int:
     if job_id is not None:
         job = load(job_id)
@@ -637,8 +659,7 @@ def status(job_id: int | None, as_json: bool) -> int:
         return 0
     running = active(jobs)
     queued = [j for j in jobs if j["state"] == "queued"]
-    print(f"{len(running)} of {slot_count()} slots in use, {len(queued)} waiting, "
-          f"load {os.getloadavg()[0]:.0f} on {os.cpu_count()} cores")
+    print(f"{len(running)} of {slot_count()} slots in use, {len(queued)} waiting{machine()}")
     for j in running:
         print(f"  {headline(j)}  [{j['cwd']}]")
     for j in queued:
