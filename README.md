@@ -194,6 +194,8 @@ Drive the release of an app over the stores' APIs, one copy for all apps:
 
 - `asc.py`: App Store Connect. `status`, `latest-build`, `stage` (version, What's New, upload, wait, attach the build,
   screenshots) and `submit`, which ships only the version and build it is given.
+  Also `reviews` (stars, ratings, latest reviews, `--since`, `--max-stars`, `--unanswered`, `--all-apps`), `feedback`
+  (TestFlight comments and crashes) and `reply`, which posts a public reply to a review only with `--execute`.
 - `play.py`: Google Play. `status`, `upload`, `promote`, `rollout`, `listing`, `testers`. Production needs
   `--yes-production`.
 

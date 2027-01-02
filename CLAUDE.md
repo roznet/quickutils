@@ -34,7 +34,7 @@ encrypted-file tests are skipped without `sops` and `age`: say so if they were.
   are single files too, but need libraries: `uv` reads their pinned versions at the top of the script. To update them,
   move `exclude-newer` as well, to a date at least a week old. `find_repo` is the same in both: change it in both.
 - **`asc.py` and `play.py` act on real stores.** Test with the fakes in `tests/`, then `status` and `--dry-run` from an
-  app's checkout. Never run `submit`, or write to production, to test. A change of `release.toml`'s format or of an
+  app's checkout. Never run `submit` or `reply --execute`, or write to production, to test. A change of `release.toml`'s format or of an
   option must keep the app repos' files and skills working.
 - `syncfiles.py` has a `__version__` (the date): change it with each change of behaviour.
 

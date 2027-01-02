@@ -276,3 +276,92 @@ def test_each_mismatch_blocks(over, fragment):
 
 def test_rejected_version_can_be_resubmitted():
     assert _check(state="REJECTED") == []
+
+
+# -- reviews, feedback, reply -------------------------------------------------
+
+def _review(rid, day, rating=5, body="Nice", reply=None):
+    return {"id": rid, "attributes": {"createdDate": f"{day}T10:00:00-08:00", "rating": rating, "territory": "USA",
+                                      "title": f"title {rid}", "body": body},
+            "relationships": {"response": {"data": {"id": reply} if reply else None}}}
+
+
+REPLY = {"id": "r1", "attributes": {"responseBody": "Thanks", "state": "PUBLISHED",
+                                    "lastModifiedDate": "2026-12-21T00:00:00-08:00"}}
+
+
+def fake_reviews(params):
+    if params.get("filter[rating]") in range(1, 6):  # the star counts
+        return {"data": [], "meta": {"paging": {"total": params["filter[rating]"]}}}
+    fake_reviews.params = params
+    return {"data": [_review("a", "2026-12-30", 1, "Bad\n\x1b[31mred"), _review("b", "2026-12-20", 5, reply="r1")],
+            "included": [REPLY], "links": {"next": "https://next/page2"}}
+
+
+def reader(repo, monkeypatch, *argv):
+    monkeypatch.setattr(asc, "public_rating", lambda app, country: f"{country} 4.50 (2)" if country == "us" else None)
+    fake = FakeAsc(config(repo), {
+        "/apps/app1/customerReviews": fake_reviews,
+        "https://next/page2": {"data": [_review("c", "2026-11-01", 3)], "links": {}},
+        "/apps/app1/betaFeedbackScreenshotSubmissions": {
+            "data": [{"id": "f1", "attributes": {"createdDate": "2026-12-30T10:00:00Z", "comment": "Button\noff",
+                                                 "email": "tester@example.com", "deviceModel": "iPhone17_1",
+                                                 "osVersion": "27.0"},
+                      "relationships": {"build": {"data": {"id": "b1"}}}}],
+            "included": [{"id": "b1", "attributes": {"version": "14"}}]},
+        "/apps/app1/betaFeedbackCrashSubmissions": {"data": []},
+        "/apps": {"data": [{"id": "app1", "attributes": {"name": "One"}}]}})
+    monkeypatch.setattr(fake, "token", lambda: "t")
+    asc.print_reports(fake, asc.build_parser().parse_args(argv))
+    assert fake.sent == []
+
+
+def test_reviews_lists_all_pages(repo, monkeypatch, capsys):
+    reader(repo, monkeypatch, "reviews")
+    out = capsys.readouterr().out
+    assert "15 written reviews (5*: 5, 4*: 4, 3*: 3, 2*: 2, 1*: 1)" in out
+    assert "all ratings: us 4.50 (2)\n" in out
+    assert [out.count(f"[{i}]") for i in "abc"] == [1, 1, 1]
+    assert "reply (PUBLISHED, 2026-12-21): Thanks" in out
+    assert "\x1b" not in out and "Bad" in out
+
+
+def test_reviews_filters(repo, monkeypatch, capsys):
+    reader(repo, monkeypatch, "reviews", "--since", "2026-12-01", "--max-stars", "3", "--unanswered")
+    out = capsys.readouterr().out
+    assert [f"[{i}]" in out for i in "abc"] == [True, False, False]
+    assert fake_reviews.params["filter[rating]"] == "1,2,3"
+
+
+def test_reviews_says_when_the_limit_cut_it(repo, monkeypatch, capsys):
+    reader(repo, monkeypatch, "reviews", "--limit", "2", "--all-apps")
+    out = capsys.readouterr().out
+    assert out.startswith("One:") and "stopped at --limit 2" in out and "[c]" not in out
+    reader(repo, monkeypatch, "reviews", "--limit", "3")
+    assert "stopped" not in capsys.readouterr().out
+
+
+def test_feedback_leaves_out_the_testers_email(repo, monkeypatch, capsys):
+    reader(repo, monkeypatch, "feedback")
+    out = capsys.readouterr().out
+    assert "screenshot  build 14  iPhone17_1 27.0  [f1]" in out and "Button off" in out
+    assert "no crash feedback" in out and "tester@" not in out
+
+
+@pytest.mark.parametrize("reply, execute, replace, posts", [
+    (None, False, False, False), (None, True, False, True),
+    ("r1", True, False, None), ("r1", False, True, False), ("r1", True, True, True)])
+def test_reply_posts_only_when_told(repo, capsys, reply, execute, replace, posts):
+    fake = FakeAsc(config(repo), {"/customerReviews/a": {
+        "data": _review("a", "2026-12-30", reply=reply), "included": [REPLY] if reply else []}})
+    if posts is None:
+        with pytest.raises(SystemExit, match="--replace"):
+            asc.reply_to_review(fake, "a", "Hello", execute, replace)
+    else:
+        asc.reply_to_review(fake, "a", "Hello", execute, replace)
+    assert fake.sent == ([("POST", "/customerReviewResponses")] if posts else [])
+
+
+def test_an_empty_reply_is_refused(repo):
+    with pytest.raises(SystemExit, match="empty"):
+        asc.reply_to_review(FakeAsc(config(repo), {}), "a", " \n", True, False)
